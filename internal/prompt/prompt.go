@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"os"
 	"os/exec"
 	"os/user"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/copecone/flipside/internal/config"
+	"github.com/copecone/flipside/internal/i18n"
 )
 
 // SessionEnv captures graphical desktop session environment variables for a user.
@@ -28,6 +30,9 @@ type SessionEnv struct {
 	XDGCurrentDesktop     string
 	XDGSessionType        string
 	Lang                  string
+	LCAll                 string
+	LCMessages            string
+	Language              string
 }
 
 // HasDisplay reports whether either a Wayland or X11 display was detected.
@@ -72,7 +77,7 @@ func (d *Detector) Detect(uid uint32, homeDir string) SessionEnv {
 		}
 	}
 
-	// 2. Scan /proc/<pid>/environ for processes owned by uid to extract graphical env vars.
+	// 2. Scan /proc/<pid>/environ for processes owned by uid to extract graphical & locale env vars.
 	if procEnv := d.scanProcEnv(uid); procEnv.HasDisplay() || procEnv.DBusSessionBusAddress != "" {
 		if env.XDGRuntimeDir == "" && procEnv.XDGRuntimeDir != "" {
 			env.XDGRuntimeDir = procEnv.XDGRuntimeDir
@@ -97,6 +102,15 @@ func (d *Detector) Detect(uid uint32, homeDir string) SessionEnv {
 		}
 		if procEnv.Lang != "" {
 			env.Lang = procEnv.Lang
+		}
+		if procEnv.LCAll != "" {
+			env.LCAll = procEnv.LCAll
+		}
+		if procEnv.LCMessages != "" {
+			env.LCMessages = procEnv.LCMessages
+		}
+		if procEnv.Language != "" {
+			env.Language = procEnv.Language
 		}
 	}
 
@@ -186,6 +200,12 @@ func parseProcEnviron(data []byte) SessionEnv {
 			env.XDGSessionType = v
 		case "LANG":
 			env.Lang = v
+		case "LC_ALL":
+			env.LCAll = v
+		case "LC_MESSAGES":
+			env.LCMessages = v
+		case "LANGUAGE":
+			env.Language = v
 		}
 	}
 	return env
@@ -200,7 +220,6 @@ func scoreSessionEnv(env SessionEnv) int {
 		score += 30
 	}
 	if score == 0 {
-		// Ignore non-graphical processes unless nothing else exists.
 		if env.DBusSessionBusAddress != "" && env.XDGRuntimeDir != "" {
 			return 1
 		}
@@ -217,6 +236,9 @@ func scoreSessionEnv(env SessionEnv) int {
 	}
 	if env.XDGRuntimeDir != "" {
 		score += 5
+	}
+	if env.Lang != "" || env.LCAll != "" || env.LCMessages != "" || env.Language != "" {
+		score += 3
 	}
 	return score
 }
@@ -284,11 +306,13 @@ type DialogRequest struct {
 	Username        string
 	Printer         string
 	JobTitle        string
-	Binding         string
+	Binding         string // "Long-Edge" or "Short-Edge"
 	OddCount        int
 	EvenCount       int
 	HasBlankPadding bool
-	EvenOrder       string
+	EvenOrder       string // "reverse" or "normal"
+	Rotate          int    // 0 or 180
+	LangOverride    i18n.Lang
 }
 
 // Prompter displays the inter-pass confirmation dialog inside the printing user's session.
@@ -308,7 +332,7 @@ func NewPrompter() *Prompter {
 }
 
 // Confirm drops privileges to req.Username, attaches to their active Wayland/X11 session,
-// and shows a kdialog (or zenity fallback) confirmation dialog.
+// and shows a localized kdialog (with visual PNG flip guide) or zenity (Pango markup guide).
 // Returns (true, nil) if the user confirms printing even pages, or (false, nil) if cancelled.
 func (p *Prompter) Confirm(ctx context.Context, req DialogRequest) (bool, error) {
 	if err := config.ValidateUsername(req.Username); err != nil {
@@ -358,9 +382,31 @@ func (p *Prompter) Confirm(ctx context.Context, req DialogRequest) (bool, error)
 		return false, err
 	}
 
-	title := fmt.Sprintf("Flipside Manual Duplex — %s", req.Printer)
-	message := FormatDialogMessage(req)
-	args := BuildDialogArgs(toolKind, title, message)
+	lang := req.LangOverride
+	if lang == "" {
+		lang = i18n.DetectLang(sess.Language, sess.LCAll, sess.LCMessages, sess.Lang)
+	}
+	msgs := i18n.Lookup(lang)
+
+	var guideImagePath string
+	if toolKind == "kdialog" {
+		if pngData := FlipGuidePNG(req.EvenOrder); len(pngData) > 0 {
+			guidePath, cleanupDir, stageErr := stageUserReadableFile(pngData, "flip-guide.png", uid, gid)
+			if stageErr == nil {
+				defer cleanupDir()
+				guideImagePath = guidePath
+			}
+		}
+	}
+
+	title := fmt.Sprintf(msgs.WindowTitle, req.Printer)
+	var message string
+	if toolKind == "kdialog" {
+		message = FormatKDialogHTML(req, msgs, guideImagePath)
+	} else {
+		message = FormatZenityMarkup(req, msgs)
+	}
+	args := BuildDialogArgs(toolKind, title, message, msgs)
 
 	cmd := exec.Command(toolBin, args...)
 	cmd.Env = BuildDialogEnv(u, sess)
@@ -412,14 +458,43 @@ func (p *Prompter) Confirm(ctx context.Context, req DialogRequest) (bool, error)
 	var exitErr *exec.ExitError
 	if errors.As(waitErr, &exitErr) {
 		code := exitErr.ExitCode()
-		// Both kdialog and zenity exit 1 when user clicks Cancel/No or closes the dialog.
-		// zenity also exits 5 on timeout.
 		if code == 1 || (toolKind == "zenity" && code == 5) {
 			return false, nil
 		}
 		return false, fmt.Errorf("%s failed (exit %d): %s", toolKind, code, strings.TrimSpace(stderr.String()))
 	}
 	return false, fmt.Errorf("%s wait failed: %w", toolKind, waitErr)
+}
+
+// stageUserReadableFile writes data into a private 0700 temp directory owned by uid:gid
+// so the privilege-dropped dialog process can read the embedded PNG guide securely.
+func stageUserReadableFile(data []byte, filename string, uid, gid uint32) (string, func(), error) {
+	dir, err := os.MkdirTemp("", "flipside-guide-*")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup := func() { _ = os.RemoveAll(dir) }
+
+	if err := os.Chmod(dir, 0o700); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	filePath := filepath.Join(dir, filename)
+	if err := os.WriteFile(filePath, data, 0o600); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	if os.Geteuid() == 0 {
+		if err := os.Chown(dir, int(uid), int(gid)); err != nil {
+			cleanup()
+			return "", nil, err
+		}
+		if err := os.Chown(filePath, int(uid), int(gid)); err != nil {
+			cleanup()
+			return "", nil, err
+		}
+	}
+	return filePath, cleanup, nil
 }
 
 func (p *Prompter) resolveDialogTool() (bin string, kind string, err error) {
@@ -439,39 +514,117 @@ func (p *Prompter) resolveDialogTool() (bin string, kind string, err error) {
 	return "", "", errors.New("neither kdialog nor zenity is installed")
 }
 
-// FormatDialogMessage constructs the human-readable instructions shown in the popup.
-func FormatDialogMessage(req DialogRequest) string {
+func localizedBindingSummary(req DialogRequest, msgs i18n.Messages) string {
+	bindingText := msgs.BindingLongEdge
+	if strings.EqualFold(req.Binding, "Short-Edge") {
+		bindingText = msgs.BindingShortEdge
+	}
+	orderText := msgs.OrderReverseLabel
+	if req.EvenOrder == config.EvenOrderNormal {
+		orderText = msgs.OrderNormalLabel
+	}
+	summary := fmt.Sprintf("%s · %s", bindingText, orderText)
+	if req.Rotate == 180 {
+		summary += " · " + msgs.AutoRotateBadge
+	}
+	return summary
+}
+
+func localizedStep1(req DialogRequest, msgs i18n.Messages) string {
+	if req.EvenOrder == config.EvenOrderNormal {
+		return msgs.Step1Normal
+	}
+	return msgs.Step1Reverse
+}
+
+// FormatKDialogHTML builds Qt Rich Text HTML including the inline PNG visual flip diagram.
+func FormatKDialogHTML(req DialogRequest, msgs i18n.Messages, guideImagePath string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Front pages (%d) have been sent to %s.\n", req.OddCount, req.Printer)
+	b.WriteString("<qt>")
+	if guideImagePath != "" {
+		fmt.Fprintf(&b, `<p align="center"><img src="%s" width="520"/></p>`, html.EscapeString(guideImagePath))
+	}
+
+	header := fmt.Sprintf(msgs.HeaderFrontSent, req.OddCount, req.Printer)
+	fmt.Fprintf(&b, `<p><b>%s</b></p>`, html.EscapeString(header))
+
+	b.WriteString(`<p>`)
 	if req.JobTitle != "" {
-		fmt.Fprintf(&b, "Document: %s\n", req.JobTitle)
+		fmt.Fprintf(&b, `<b>%s:</b> %s<br/>`, html.EscapeString(msgs.LabelDocument), html.EscapeString(req.JobTitle))
 	}
-	if req.Binding != "" {
-		fmt.Fprintf(&b, "Binding: %s (even order: %s)\n", req.Binding, req.EvenOrder)
-	}
-	b.WriteString("\nWait for the printer to finish all front pages, reinsert the stack into the paper tray for the back side, then click \"Print Even Pages\".\n")
+	fmt.Fprintf(&b, `<b>%s:</b> %s`, html.EscapeString(msgs.LabelBinding), html.EscapeString(localizedBindingSummary(req, msgs)))
+	b.WriteString(`</p>`)
+
+	fmt.Fprintf(&b, `<p><b>%s</b><br/>%s<br/>%s<br/>%s</p>`,
+		html.EscapeString(msgs.GuideTitle),
+		html.EscapeString(localizedStep1(req, msgs)),
+		html.EscapeString(msgs.Step2Flip),
+		html.EscapeString(msgs.Step3Continue),
+	)
+
 	if req.HasBlankPadding {
-		b.WriteString("\nNote: This document has an odd number of pages; a blank page is automatically included to keep sheet alignment.\n")
+		fmt.Fprintf(&b, `<p><b>%s</b></p>`, html.EscapeString(msgs.BlankPaddingNote))
 	}
+
+	fmt.Fprintf(&b, `<p><small>%s</small></p>`, html.EscapeString(msgs.CancelSafeNote))
+	b.WriteString("</qt>")
+	return b.String()
+}
+
+// FormatZenityMarkup builds Pango markup with a localized visual box-drawing flip guide.
+func FormatZenityMarkup(req DialogRequest, msgs i18n.Messages) string {
+	var b strings.Builder
+
+	header := fmt.Sprintf(msgs.HeaderFrontSent, req.OddCount, req.Printer)
+	fmt.Fprintf(&b, "<b>%s</b>\n", html.EscapeString(header))
+	if req.JobTitle != "" {
+		fmt.Fprintf(&b, "<b>%s:</b> %s\n", html.EscapeString(msgs.LabelDocument), html.EscapeString(req.JobTitle))
+	}
+	fmt.Fprintf(&b, "<b>%s:</b> %s\n\n", html.EscapeString(msgs.LabelBinding), html.EscapeString(localizedBindingSummary(req, msgs)))
+
+	// Compact visual flip diagram rendered in monospace inside Pango markup.
+	diagram := fmt.Sprintf(
+		"┌──────────┐    %s    ┌──────────┐        ┌──────────┐\n"+
+			"│  %-6s  │  ─────────▶  │  %-6s  │  ───▶  │  %-6s  │\n"+
+			"│  ━━━━━━  │              │  ┄┄┄┄┄┄  │        │    ↓     │\n"+
+			"│  %-6s  │              │  %-6s  │        │  %-6s  │\n"+
+			"└──────────┘              └──────────┘        └──────────┘",
+		msgs.AsciiFlipLabel,
+		msgs.AsciiTopMarker, msgs.AsciiTopMarker, msgs.AsciiTopMarker,
+		msgs.AsciiFrontLabel, msgs.AsciiBackLabel, msgs.AsciiTrayLabel,
+	)
+	fmt.Fprintf(&b, "<tt>%s</tt>\n\n", html.EscapeString(diagram))
+
+	fmt.Fprintf(&b, "<b>%s</b>\n%s\n%s\n%s",
+		html.EscapeString(msgs.GuideTitle),
+		html.EscapeString(localizedStep1(req, msgs)),
+		html.EscapeString(msgs.Step2Flip),
+		html.EscapeString(msgs.Step3Continue),
+	)
+
+	if req.HasBlankPadding {
+		fmt.Fprintf(&b, "\n\n<b>%s</b>", html.EscapeString(msgs.BlankPaddingNote))
+	}
+	fmt.Fprintf(&b, "\n\n<small>%s</small>", html.EscapeString(msgs.CancelSafeNote))
 	return b.String()
 }
 
 // BuildDialogArgs builds the exact command-line argument slice for kdialog or zenity.
-func BuildDialogArgs(toolKind, title, message string) []string {
+func BuildDialogArgs(toolKind, title, message string, msgs i18n.Messages) []string {
 	if toolKind == "kdialog" {
 		return []string{
 			"--title", title,
 			"--yesno", message,
-			"--yes-label", "Print Even Pages",
-			"--no-label", "Cancel",
+			"--yes-label", msgs.YesButton,
+			"--no-label", msgs.NoButton,
 		}
 	}
 	return []string{
 		"--question",
 		"--title=" + title,
 		"--text=" + message,
-		"--ok-label=Print Even Pages",
-		"--cancel-label=Cancel",
+		"--ok-label=" + msgs.YesButton,
+		"--cancel-label=" + msgs.NoButton,
 	}
 }
 
@@ -487,6 +640,15 @@ func BuildDialogEnv(u *user.User, sess SessionEnv) []string {
 		"LOGNAME=" + u.Username,
 		"PATH=/usr/local/bin:/usr/bin:/bin",
 		"LANG=" + lang,
+	}
+	if sess.LCAll != "" {
+		env = append(env, "LC_ALL="+sess.LCAll)
+	}
+	if sess.LCMessages != "" {
+		env = append(env, "LC_MESSAGES="+sess.LCMessages)
+	}
+	if sess.Language != "" {
+		env = append(env, "LANGUAGE="+sess.Language)
 	}
 	if sess.XDGRuntimeDir != "" {
 		env = append(env, "XDG_RUNTIME_DIR="+sess.XDGRuntimeDir)
