@@ -1,0 +1,19 @@
+# Binaries
+/flipside
+*.exe
+*.out
+
+# Test and coverage artifacts
+*.test
+coverage.out
+coverage.html
+
+# Generated test PDFs
+flipside-test.pdf
+
+# Editor / OS files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*~
