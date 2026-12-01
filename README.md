@@ -12,6 +12,7 @@ Instead of creating duplicate virtual printer queues (e.g., `MyPrinter` + `MyPri
 - **Correct odd-page alignment** — Automatically pads a blank back page in the exact position required by `--even-order` (`reverse` prepends blank so the top sheet stays blank; `normal` appends blank so sheets stay collated).
 - **1-page short-circuit** — Single-page documents sent with duplex enabled print immediately without a popup.
 - **Wayland & X11 session aware** — Detects the printing user's graphical session (`WAYLAND_DISPLAY`, `DISPLAY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`) and drops privileges (`root` → printing user) before launching `kdialog` or `zenity`.
+- **Visual flip guide & localization (i18n)** — Displays an embedded 3-step paper-flip illustration (`kdialog` inline PNG / `zenity` Pango diagram) localized automatically from the user's desktop locale (`en`, `ko`, `ja`).
 - **Clean cancellation & signal handling** — Clicking Cancel exits cleanly (`0`) so CUPS never pauses the queue. `SIGTERM`/`SIGINT` terminates child process groups immediately and cleans up private `0700` temp directories.
 - **Pure Go stdlib** — Build and test with plain `go build` and `go test`.
 
@@ -139,6 +140,13 @@ sudo flipside unwrap My_Inkjet
 ```bash
 flipside test-pdf                     # creates 4-page flipside-test.pdf
 flipside test-pdf --pages=3 cal3.pdf  # creates 3-page PDF (also verifies odd-page blank padding)
+```
+
+### Preview the localized visual flip-guide dialog
+
+```bash
+flipside preview-dialog --even-order=reverse --binding=long --odd-pages
+flipside preview-dialog --lang=ko --even-order=reverse --binding=short --rotate=180
 ```
 
 ## Recommended Settings & Calibration Guide

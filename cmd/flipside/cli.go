@@ -9,13 +9,16 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"text/tabwriter"
 
 	"github.com/copecone/flipside/internal/config"
+	"github.com/copecone/flipside/internal/i18n"
 	"github.com/copecone/flipside/internal/ppd"
+	"github.com/copecone/flipside/internal/prompt"
 	"github.com/copecone/flipside/internal/testpdf"
 )
 
@@ -85,6 +88,8 @@ func (c *CLI) Run(ctx context.Context, args []string) int {
 		return c.cmdDoctor(args[1:])
 	case "test-pdf":
 		err = c.cmdTestPDF(args[1:])
+	case "preview-dialog":
+		err = c.cmdPreviewDialog(ctx, args[1:])
 	case "version", "--version":
 		_, _ = fmt.Fprintf(c.Stdout, "flipside %s\n", version)
 		return 0
@@ -115,16 +120,18 @@ Usage:
   flipside list
   flipside doctor
   flipside test-pdf [--pages=3|4] [output.pdf]
+  flipside preview-dialog [--even-order=reverse|normal] [--binding=long|short] [--rotate=0|180] [--odd-pages] [--lang=en|ko|ja]
   flipside version
 
 Commands:
-  install     Install flipside CLI (/usr/local/bin/flipside) and CUPS backend (/usr/lib/cups/backend/flipside)
-  uninstall   Remove flipside binaries (refuses if wrapped printers remain unless --unwrap-all is passed)
-  wrap        Wrap an existing CUPS printer in-place for manual duplex printing
-  unwrap      Restore a wrapped printer to its original Device URI and PPD
-  list        Show currently wrapped printers and their duplex settings
-  doctor      Verify external dependencies, permissions, and wrapped printer health
-  test-pdf    Generate a 3- or 4-page duplex calibration PDF
+  install        Install flipside CLI (/usr/local/bin/flipside) and CUPS backend (/usr/lib/cups/backend/flipside)
+  uninstall      Remove flipside binaries (refuses if wrapped printers remain unless --unwrap-all is passed)
+  wrap           Wrap an existing CUPS printer in-place for manual duplex printing
+  unwrap         Restore a wrapped printer to its original Device URI and PPD
+  list           Show currently wrapped printers and their duplex settings
+  doctor         Verify external dependencies, permissions, and wrapped printer health
+  test-pdf       Generate a 3- or 4-page duplex calibration PDF
+  preview-dialog Preview the localized visual flip-guide dialog without printing
 `)
 }
 
@@ -584,6 +591,72 @@ func (c *CLI) cmdTestPDF(args []string) error {
 	_, _ = fmt.Fprintf(c.Stdout, "Generated %d-page calibration PDF: %s (%d bytes)\n", *pages, outPath, len(data))
 	_, _ = fmt.Fprintf(c.Stdout, "Test long-edge:  lp -d <printer> -o sides=two-sided-long-edge %s\n", outPath)
 	_, _ = fmt.Fprintf(c.Stdout, "Test short-edge: lp -d <printer> -o sides=two-sided-short-edge %s\n", outPath)
+	return nil
+}
+
+func (c *CLI) cmdPreviewDialog(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("preview-dialog", flag.ContinueOnError)
+	fs.SetOutput(c.Stderr)
+	evenOrder := fs.String("even-order", config.EvenOrderReverse, "even page order: reverse or normal")
+	bindingFlag := fs.String("binding", "long", "binding mode: long or short")
+	rotate := fs.Int("rotate", 0, "back-side rotation: 0 or 180")
+	oddPages := fs.Bool("odd-pages", false, "preview odd-page blank padding notice")
+	langFlag := fs.String("lang", "", "override dialog language (en, ko, ja); defaults to session locale")
+	printer := fs.String("printer", "Preview_Printer", "printer name shown in dialog")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := config.ValidateEvenOrder(*evenOrder); err != nil {
+		return err
+	}
+	if err := config.ValidateRotation(*rotate); err != nil {
+		return err
+	}
+	binding := "Long-Edge"
+	switch strings.ToLower(*bindingFlag) {
+	case "long", "long-edge":
+		binding = "Long-Edge"
+	case "short", "short-edge":
+		binding = "Short-Edge"
+	default:
+		return fmt.Errorf("invalid --binding %q: must be long or short", *bindingFlag)
+	}
+
+	var langOverride i18n.Lang
+	if *langFlag != "" {
+		parsed, err := i18n.ParseLang(*langFlag)
+		if err != nil {
+			return err
+		}
+		langOverride = parsed
+	}
+
+	cur, err := user.Current()
+	if err != nil {
+		return fmt.Errorf("resolve current user: %w", err)
+	}
+
+	prompter := prompt.NewPrompter()
+	proceed, err := prompter.Confirm(ctx, prompt.DialogRequest{
+		Username:        cur.Username,
+		Printer:         *printer,
+		JobTitle:        "flipside-test.pdf",
+		Binding:         binding,
+		OddCount:        2,
+		EvenCount:       2,
+		HasBlankPadding: *oddPages,
+		EvenOrder:       *evenOrder,
+		Rotate:          *rotate,
+		LangOverride:    langOverride,
+	})
+	if err != nil {
+		return err
+	}
+	if proceed {
+		_, _ = fmt.Fprintln(c.Stdout, "Dialog result: continue (print even pages)")
+	} else {
+		_, _ = fmt.Fprintln(c.Stdout, "Dialog result: cancel")
+	}
 	return nil
 }
 

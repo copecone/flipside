@@ -63,7 +63,7 @@ func isCupsBackendPath(p string) bool {
 
 func isKnownCLISubcommand(s string) bool {
 	switch s {
-	case "install", "uninstall", "wrap", "unwrap", "list", "doctor", "test-pdf", "version", "help", "-h", "--help", "--version":
+	case "install", "uninstall", "wrap", "unwrap", "list", "doctor", "test-pdf", "preview-dialog", "version", "help", "-h", "--help", "--version":
 		return true
 	default:
 		return false
