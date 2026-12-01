@@ -232,6 +232,7 @@ func (r *Runner) Run(ctx context.Context, args []string) int {
 		EvenCount:       len(splitRes.Plan.EvenEntries),
 		HasBlankPadding: splitRes.Plan.NeedsBlank,
 		EvenOrder:       cfg.EvenOrder,
+		Rotate:          rotate,
 	})
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
