@@ -1,0 +1,270 @@
+package backend
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/copecone/flipside/internal/config"
+	"github.com/copecone/flipside/internal/pdf"
+	"github.com/copecone/flipside/internal/prompt"
+)
+
+func TestParseAndCleanOptions(t *testing.T) {
+	tests := []struct {
+		name        string
+		raw         string
+		wantMode    DuplexMode
+		wantCleaned string
+	}{
+		{
+			name:        "sides long edge stripped while preserving other options",
+			raw:         `PageSize=A4 sides=two-sided-long-edge ColorModel=Gray MediaType=Plain`,
+			wantMode:    DuplexLongEdge,
+			wantCleaned: `PageSize=A4 ColorModel=Gray MediaType=Plain`,
+		},
+		{
+			name:        "sides short edge with quoted value preserved",
+			raw:         `job-name="Annual Report 2026" sides=two-sided-short-edge fit-to-page`,
+			wantMode:    DuplexShortEdge,
+			wantCleaned: `job-name="Annual Report 2026" fit-to-page`,
+		},
+		{
+			name:        "PPD Duplex and vendor duplex keys all removed",
+			raw:         `ColorModel=RGB Duplex=DuplexNoTumble JCLDuplex=DuplexNoTumble EFDuplex=LongEdge KD03Duplex=DuplexTumble Quality=High`,
+			wantMode:    DuplexShortEdge,
+			wantCleaned: `ColorModel=RGB Quality=High`,
+		},
+		{
+			name:        "sides takes precedence over legacy Duplex",
+			raw:         `Duplex=DuplexTumble sides=one-sided PageSize=Letter`,
+			wantMode:    DuplexNone,
+			wantCleaned: `PageSize=Letter`,
+		},
+		{
+			name:        "no duplex options present",
+			raw:         `PageSize=A4 number-up=2`,
+			wantMode:    DuplexNone,
+			wantCleaned: `PageSize=A4 number-up=2`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mode, cleaned := ParseAndCleanOptions(tc.raw)
+			if mode != tc.wantMode {
+				t.Errorf("mode = %v, want %v", mode, tc.wantMode)
+			}
+			if cleaned != tc.wantCleaned {
+				t.Errorf("cleaned = %q, want %q", cleaned, tc.wantCleaned)
+			}
+		})
+	}
+}
+
+type mockPrompter struct {
+	proceed bool
+	err     error
+	called  int
+	lastReq prompt.DialogRequest
+}
+
+func (m *mockPrompter) Confirm(_ context.Context, req prompt.DialogRequest) (bool, error) {
+	m.called++
+	m.lastReq = req
+	return m.proceed, m.err
+}
+
+type mockPDFRunner struct {
+	pages int
+}
+
+func (m *mockPDFRunner) Run(_ context.Context, _ string, args ...string) (pdf.CommandResult, error) {
+	if len(args) > 0 && args[0] == "--show-npages" {
+		return pdf.CommandResult{Stdout: fmt.Sprintf("%d\n", m.pages)}, nil
+	}
+	outPath := args[len(args)-1]
+	// Encode the qpdf args into the output file so our fake backend can assert what was printed.
+	content := "%PDF-1.4\n% " + strings.Join(args, " ") + "\n%%EOF\n"
+	if err := os.WriteFile(outPath, []byte(content), 0o600); err != nil {
+		return pdf.CommandResult{ExitCode: 2}, err
+	}
+	return pdf.CommandResult{}, nil
+}
+
+func setupTestBackendEnv(t *testing.T, mime string) (store *config.Store, backendDir, filterBin, logFile string) {
+	t.Helper()
+	root := t.TempDir()
+	store = config.NewStore(filepath.Join(root, "etc-flipside"))
+	backendDir = filepath.Join(root, "backends")
+	if err := os.MkdirAll(backendDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	logFile = filepath.Join(root, "backend-invocations.log")
+
+	// Create executable fake cupsfilter script that writes predictable filtered bytes to stdout.
+	filterBin = filepath.Join(root, "fake-cupsfilter")
+	filterScript := "#!/bin/sh\nprintf 'FILTERED:%s\\n' \"$*\"\n"
+	if err := os.WriteFile(filterBin, []byte(filterScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create executable fake original backend script ("usb") that records env & args
+	// and emits a realistic CUPS marker-levels stderr line.
+	usbBackend := filepath.Join(backendDir, "usb")
+	usbScript := fmt.Sprintf(`#!/bin/sh
+printf 'CALL|URI=%%s|PPD=%%s|CT=%%s|FCT=%%s|ARGS=%%s|%%s|%%s|%%s|%%s\n' \
+  "$DEVICE_URI" "$PPD" "$CONTENT_TYPE" "$FINAL_CONTENT_TYPE" "$1" "$2" "$3" "$4" "$5" >> %q
+echo "ATTR: marker-levels=85,70,60,90" >&2
+exit 0
+`, logFile)
+	if err := os.WriteFile(usbBackend, []byte(usbScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	ppdPath, err := store.SaveOriginalPPD("Test_Inkjet", []byte("*PPD-Adobe: \"4.3\"\n*NickName: \"Test\"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = store.Save(config.PrinterConfig{
+		Printer:     "Test_Inkjet",
+		OriginalURI: "usb://Example/Inkjet?serial=ABC123",
+		OriginalPPD: ppdPath,
+		FinalMIME:   mime,
+		EvenOrder:   config.EvenOrderReverse,
+		LongRotate:  0,
+		ShortRotate: 180,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return store, backendDir, filterBin, logFile
+}
+
+func TestBackendDiscovery(t *testing.T) {
+	var stdout bytes.Buffer
+	r := &Runner{Stdout: &stdout}
+	code := r.Run(context.Background(), []string{"/usr/lib/cups/backend/flipside"})
+	if code != ExitOK {
+		t.Fatalf("expected exit 0, got %d", code)
+	}
+	if strings.TrimSpace(stdout.String()) != DiscoveryLine {
+		t.Fatalf("stdout = %q, want %q", stdout.String(), DiscoveryLine)
+	}
+}
+
+func TestBackendSimplexForwardsDirectlyAndPassesStderr(t *testing.T) {
+	store, backendDir, filterBin, logFile := setupTestBackendEnv(t, "image/pwg-raster")
+	var stderr bytes.Buffer
+	mp := &mockPrompter{proceed: true}
+
+	r := &Runner{
+		Store:          store,
+		Splitter:       &pdf.Splitter{Runner: &mockPDFRunner{pages: 4}},
+		Prompter:       mp,
+		CupsFilterBin:  filterBin,
+		CupsBackendDir: backendDir,
+		Stdin:          bytes.NewBufferString("%PDF-1.4\n%%EOF\n"),
+		Stderr:         &stderr,
+		EnvFunc: func(k string) string {
+			if k == "DEVICE_URI" {
+				return "flipside://Test_Inkjet?even_order=reverse&long_rotate=0&short_rotate=180"
+			}
+			return ""
+		},
+	}
+
+	// 5 args (no file path -> read from Stdin).
+	code := r.Run(context.Background(), []string{
+		"/usr/lib/cups/backend/flipside", "42", "alice", "Report", "1", "PageSize=A4 sides=one-sided",
+	})
+	if code != ExitOK {
+		t.Fatalf("expected exit 0, got %d; stderr:\n%s", code, stderr.String())
+	}
+	if mp.called != 0 {
+		t.Fatalf("simplex job must not invoke popup, got %d calls", mp.called)
+	}
+	if !strings.Contains(stderr.String(), "ATTR: marker-levels=85,70,60,90") {
+		t.Fatalf("expected original backend stderr marker-levels passthrough, got:\n%s", stderr.String())
+	}
+
+	logBytes, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read backend log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(logBytes)), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("expected 1 original backend call, got %d: %v", len(lines), lines)
+	}
+	if !strings.Contains(lines[0], "URI=usb://Example/Inkjet?serial=ABC123") ||
+		!strings.Contains(lines[0], "FINAL_CONTENT_TYPE=image/pwg-raster") && !strings.Contains(lines[0], "FCT=image/pwg-raster") ||
+		strings.Contains(lines[0], "sides=") {
+		t.Fatalf("unexpected backend call line: %s", lines[0])
+	}
+}
+
+func TestBackendDuplexContinueAndCancel(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		pages          int
+		proceed        bool
+		wantBackendCnt int
+		wantPromptCnt  int
+	}{
+		{"3-page duplex continue", 3, true, 2, 1},
+		{"3-page duplex cancel exits 0 cleanly", 3, false, 1, 1},
+		{"1-page duplex skips popup and prints once", 1, true, 1, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, backendDir, filterBin, logFile := setupTestBackendEnv(t, "image/pwg-raster")
+			var stderr bytes.Buffer
+			mp := &mockPrompter{proceed: tc.proceed}
+
+			inPDF := filepath.Join(t.TempDir(), "doc.pdf")
+			if err := os.WriteFile(inPDF, []byte("%PDF-1.4\n%%EOF\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			r := &Runner{
+				Store:          store,
+				Splitter:       &pdf.Splitter{Runner: &mockPDFRunner{pages: tc.pages}},
+				Prompter:       mp,
+				CupsFilterBin:  filterBin,
+				CupsBackendDir: backendDir,
+				Stderr:         &stderr,
+				EnvFunc: func(k string) string {
+					if k == "DEVICE_URI" {
+						return "flipside://Test_Inkjet?even_order=reverse&long_rotate=0&short_rotate=180"
+					}
+					return ""
+				},
+			}
+
+			code := r.Run(context.Background(), []string{
+				"/usr/lib/cups/backend/flipside", "99", "alice", "Slides", "1", "sides=two-sided-short-edge PageSize=A4", inPDF,
+			})
+			if code != ExitOK {
+				t.Fatalf("expected exit 0, got %d; stderr:\n%s", code, stderr.String())
+			}
+			if mp.called != tc.wantPromptCnt {
+				t.Fatalf("prompt calls = %d, want %d", mp.called, tc.wantPromptCnt)
+			}
+			if tc.wantPromptCnt == 1 && !mp.lastReq.HasBlankPadding {
+				t.Fatalf("expected HasBlankPadding=true for 3-page job")
+			}
+
+			logBytes, err := os.ReadFile(logFile)
+			if err != nil {
+				t.Fatalf("read backend log: %v", err)
+			}
+			lines := strings.Split(strings.TrimSpace(string(logBytes)), "\n")
+			if len(lines) != tc.wantBackendCnt {
+				t.Fatalf("backend calls = %d, want %d\n%s", len(lines), tc.wantBackendCnt, string(logBytes))
+			}
+		})
+	}
+}
