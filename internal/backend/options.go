@@ -1,6 +1,8 @@
 package backend
 
 import (
+	"crypto/rand"
+	"fmt"
 	"strings"
 )
 
@@ -84,6 +86,35 @@ func ParseAndCleanOptions(raw string) (DuplexMode, string) {
 		mode = ppdMode
 	}
 	return mode, strings.Join(cleaned, " ")
+}
+
+// WithFreshJobUUID returns a CUPS options string with any existing job-uuid
+// replaced by a newly generated RFC 4122 UUID v4 (job-uuid=urn:uuid:<uuid>).
+// Vendor PPD filters and backends (such as Canon's rastertocanonij + cnijlgmon3)
+// correlate job completion by matching this UUID between the filtered stream and
+// the backend's argv[5]; generating one per pass also ensures duplex pass 1 and
+// pass 2 are tracked as distinct jobs by the printer.
+func WithFreshJobUUID(raw string) string {
+	tokens := tokenizeOptions(raw)
+	out := make([]string, 0, len(tokens)+1)
+	for _, tok := range tokens {
+		key, _, _ := splitOptionToken(tok)
+		if strings.EqualFold(key, "job-uuid") {
+			continue
+		}
+		out = append(out, tok)
+	}
+	out = append(out, "job-uuid=urn:uuid:"+newUUIDv4())
+	return strings.Join(out, " ")
+}
+
+func newUUIDv4() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // RFC 4122 variant
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
+		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 func parseSidesValue(val string) (DuplexMode, bool) {

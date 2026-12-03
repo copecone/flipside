@@ -315,3 +315,102 @@ func TestUsePPDFiltersDefaultsAndOctetStreamEnv(t *testing.T) {
 		t.Fatalf("unexpected content types for UsePPDFilters=true: CT=%q FCT=%q", envMap["CONTENT_TYPE"], envMap["FINAL_CONTENT_TYPE"])
 	}
 }
+
+func TestWithFreshJobUUIDAndPassCorrelation(t *testing.T) {
+	first := WithFreshJobUUID("MediaType=highres job-uuid=urn:uuid:00000000-0000-0000-0000-000000000000")
+	second := WithFreshJobUUID(first)
+
+	if strings.Contains(first, "00000000-0000-0000-0000-000000000000") {
+		t.Fatalf("expected stale job-uuid to be replaced, got %q", first)
+	}
+	if strings.Count(first, "job-uuid=urn:uuid:") != 1 {
+		t.Fatalf("expected exactly one job-uuid token, got %q", first)
+	}
+	if first == second {
+		t.Fatalf("expected distinct UUIDs per pass, got identical %q", first)
+	}
+	if !strings.Contains(first, "MediaType=highres") {
+		t.Fatalf("expected other options preserved, got %q", first)
+	}
+
+	// Verify end-to-end that UsePPDFilters=true passes the exact same per-pass job-uuid
+	// to both cupsfilter and the original backend, with distinct UUIDs for odd vs even pass.
+	store, backendDir, filterBin, logFile := setupTestBackendEnv(t, "application/vnd.cups-raster")
+	cfg, err := store.Load("Test_Inkjet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.UsePPDFilters = true
+	if err := store.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	inPDF := filepath.Join(t.TempDir(), "doc.pdf")
+	if err := os.WriteFile(inPDF, []byte("%PDF-1.4\n%%EOF\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var stderr bytes.Buffer
+	r := &Runner{
+		Store:          store,
+		Splitter:       &pdf.Splitter{Runner: &mockPDFRunner{pages: 2}},
+		Prompter:       &mockPrompter{proceed: true},
+		CupsFilterBin:  filterBin,
+		CupsBackendDir: backendDir,
+		Stderr:         &stderr,
+		EnvFunc: func(k string) string {
+			if k == "DEVICE_URI" {
+				return "flipside://Test_Inkjet?even_order=normal&long_rotate=180&short_rotate=0"
+			}
+			return ""
+		},
+	}
+
+	code := r.Run(context.Background(), []string{
+		"/usr/lib/cups/backend/flipside", "77", "alice", "Doc", "1", "sides=two-sided-long-edge MediaType=highres", inPDF,
+	})
+	if code != ExitOK {
+		t.Fatalf("expected exit 0, got %d; stderr:\n%s", code, stderr.String())
+	}
+
+	logBytes, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(logBytes)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 backend calls, got %d: %v", len(lines), lines)
+	}
+
+	extractUUID := func(s string) string {
+		idx := strings.Index(s, "job-uuid=urn:uuid:")
+		if idx < 0 {
+			return ""
+		}
+		rest := s[idx+len("job-uuid=urn:uuid:"):]
+		if len(rest) < 36 {
+			return ""
+		}
+		return rest[:36]
+	}
+
+	var passUUIDs [2]string
+	for i, line := range lines {
+		if !strings.Contains(line, "FCT=application/octet-stream|") {
+			t.Fatalf("pass %d: expected FINAL_CONTENT_TYPE=application/octet-stream, got: %s", i+1, line)
+		}
+		parts := strings.SplitN(line, "|STDIN=", 2)
+		if len(parts) != 2 {
+			t.Fatalf("pass %d: missing STDIN payload in log: %s", i+1, line)
+		}
+		backendUUID := extractUUID(parts[0])
+		filterUUID := extractUUID(parts[1])
+		if backendUUID == "" || backendUUID != filterUUID {
+			t.Fatalf("pass %d: mismatched job-uuid between cupsfilter (%q) and backend (%q)", i+1, filterUUID, backendUUID)
+		}
+		passUUIDs[i] = backendUUID
+	}
+	if passUUIDs[0] == passUUIDs[1] {
+		t.Fatalf("expected distinct job-uuid for pass 1 and pass 2, both got %q", passUUIDs[0])
+	}
+}

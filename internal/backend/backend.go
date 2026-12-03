@@ -300,10 +300,15 @@ func (r *Runner) forwardPDF(
 		copies = "1"
 	}
 
+	passOptions := cleanedOptions
+	if cfg.UsePPDFilters {
+		passOptions = WithFreshJobUUID(cleanedOptions)
+	}
+
 	payloadPath := pdfPath
 	if needsCupsFilter(cfg) {
 		filteredPath := filepath.Join(tmpDir, tag+".filtered")
-		if err := r.runCupsFilter(ctx, cfg, cleanedOptions, pdfPath, filteredPath); err != nil {
+		if err := r.runCupsFilter(ctx, cfg, passOptions, pdfPath, filteredPath); err != nil {
 			r.logf("ERROR: flipside: cupsfilter (%s): %v", tag, err)
 			return ExitFailed
 		}
@@ -321,7 +326,7 @@ func (r *Runner) forwardPDF(
 	}
 	defer func() { _ = payloadFile.Close() }()
 
-	cmd := exec.Command(backendPath, job.JobID, job.User, job.Title, copies, cleanedOptions)
+	cmd := exec.Command(backendPath, job.JobID, job.User, job.Title, copies, passOptions)
 	// Per CUPS backend ABI, argv[0] is the Device URI.
 	cmd.Args[0] = cfg.OriginalURI
 	cmd.Env = buildBackendEnv(os.Environ(), cfg)
