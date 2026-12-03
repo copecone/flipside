@@ -2,6 +2,7 @@ package prompt
 
 import (
 	"bytes"
+	"image"
 	"image/png"
 	"os"
 	"os/user"
@@ -120,6 +121,7 @@ func TestDetectorFallbackX11Socket(t *testing.T) {
 }
 
 func TestFlipGuidePNG(t *testing.T) {
+	var prevBounds image.Rectangle
 	for _, order := range []string{config.EvenOrderReverse, config.EvenOrderNormal} {
 		data := FlipGuidePNG(order)
 		if len(data) == 0 {
@@ -129,9 +131,13 @@ func TestFlipGuidePNG(t *testing.T) {
 		if err != nil {
 			t.Fatalf("invalid embedded PNG for %q: %v", order, err)
 		}
-		if img.Bounds().Dx() != 520 || img.Bounds().Dy() < 200 {
-			t.Errorf("unexpected embedded PNG dimensions %v", img.Bounds())
+		if img.Bounds().Dx() < 1000 || img.Bounds().Dy() < 400 {
+			t.Errorf("expected HiDPI embedded PNG dimensions, got %v", img.Bounds())
 		}
+		if !prevBounds.Empty() && img.Bounds() != prevBounds {
+			t.Errorf("mismatched guide dimensions: %v vs %v", img.Bounds(), prevBounds)
+		}
+		prevBounds = img.Bounds()
 	}
 	if bytes.Equal(FlipGuidePNG(config.EvenOrderReverse), FlipGuidePNG(config.EvenOrderNormal)) {
 		t.Errorf("reverse and normal flip guide PNGs should differ")
