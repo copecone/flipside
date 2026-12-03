@@ -159,7 +159,8 @@ func TestFormatDialogsLocalizedAndEscaped(t *testing.T) {
 	ko := i18n.Lookup(i18n.LangKO)
 	htmlOut := FormatKDialogHTML(req, ko, "/tmp/flip-guide.png")
 	for _, want := range []string{
-		`<img src="/tmp/flip-guide.png"`,
+		`<img src="/tmp/flip-guide.png" width="520" height="255"/>`,
+		`Printer_1: 앞면 2쪽 출력 완료`,
 		`&lt;Annual &amp; Report&gt;`,
 		`짧은 쪽 제본`,
 		`180° 회전`,
@@ -170,11 +171,15 @@ func TestFormatDialogsLocalizedAndEscaped(t *testing.T) {
 			t.Errorf("kdialog HTML missing %q:\n%s", want, htmlOut)
 		}
 	}
+	if strings.Contains(htmlOut, "%!") {
+		t.Errorf("format directive error in kdialog HTML:\n%s", htmlOut)
+	}
 
 	en := i18n.Lookup(i18n.LangEN)
 	pangoOut := FormatZenityMarkup(req, en)
 	for _, want := range []string{
 		`<tt>`,
+		`Printer_1: 2 front page(s) sent`,
 		`&lt;Annual &amp; Report&gt;`,
 		`Short-Edge`,
 		`180° rotated`,
@@ -184,6 +189,27 @@ func TestFormatDialogsLocalizedAndEscaped(t *testing.T) {
 		if !strings.Contains(pangoOut, want) {
 			t.Errorf("zenity markup missing %q:\n%s", want, pangoOut)
 		}
+	}
+	if strings.Contains(pangoOut, "%!") {
+		t.Errorf("format directive error in zenity markup:\n%s", pangoOut)
+	}
+}
+
+func TestStageUserReadableFileIgnoresCupsTMPDIR(t *testing.T) {
+	runtimeDir := t.TempDir()
+	t.Setenv("TMPDIR", "/var/spool/cups/tmp")
+	path, cleanup, err := stageUserReadableFile(runtimeDir, []byte("pngdata"), "flip-guide.png", 1000, 1000)
+	if err != nil {
+		t.Fatalf("stageUserReadableFile failed: %v", err)
+	}
+	defer cleanup()
+
+	if !strings.HasPrefix(path, runtimeDir) {
+		t.Fatalf("staged path %q must be inside runtimeDir %q, not TMPDIR", path, runtimeDir)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != "pngdata" {
+		t.Fatalf("read staged file = (%q, %v), want (pngdata, nil)", string(got), err)
 	}
 }
 

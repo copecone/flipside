@@ -391,7 +391,13 @@ func (p *Prompter) Confirm(ctx context.Context, req DialogRequest) (bool, error)
 	var guideImagePath string
 	if toolKind == "kdialog" {
 		if pngData := FlipGuidePNG(req.EvenOrder); len(pngData) > 0 {
-			guidePath, cleanupDir, stageErr := stageUserReadableFile(pngData, "flip-guide.png", uid, gid)
+			stageBase := sess.XDGRuntimeDir
+			if stageBase == "" {
+				// Never pass "" to os.MkdirTemp here: cupsd sets TMPDIR=/var/spool/cups/tmp
+				// (owned by root:cups 0710), which is unreadable after dropping privileges.
+				stageBase = "/tmp"
+			}
+			guidePath, cleanupDir, stageErr := stageUserReadableFile(stageBase, pngData, "flip-guide.png", uid, gid)
 			if stageErr == nil {
 				defer cleanupDir()
 				guideImagePath = guidePath
@@ -467,9 +473,13 @@ func (p *Prompter) Confirm(ctx context.Context, req DialogRequest) (bool, error)
 }
 
 // stageUserReadableFile writes data into a private 0700 temp directory owned by uid:gid
+// inside baseDir (typically XDG_RUNTIME_DIR or /tmp, never CUPS's restricted TMPDIR)
 // so the privilege-dropped dialog process can read the embedded PNG guide securely.
-func stageUserReadableFile(data []byte, filename string, uid, gid uint32) (string, func(), error) {
-	dir, err := os.MkdirTemp("", "flipside-guide-*")
+func stageUserReadableFile(baseDir string, data []byte, filename string, uid, gid uint32) (string, func(), error) {
+	if baseDir == "" {
+		baseDir = "/tmp"
+	}
+	dir, err := os.MkdirTemp(baseDir, "flipside-guide-*")
 	if err != nil {
 		return "", nil, err
 	}
@@ -542,7 +552,7 @@ func FormatKDialogHTML(req DialogRequest, msgs i18n.Messages, guideImagePath str
 	var b strings.Builder
 	b.WriteString("<qt>")
 	if guideImagePath != "" {
-		fmt.Fprintf(&b, `<p align="center"><img src="%s" width="520"/></p>`, html.EscapeString(guideImagePath))
+		fmt.Fprintf(&b, `<p align="center"><img src="%s" width="520" height="255"/></p>`, html.EscapeString(guideImagePath))
 	}
 
 	header := fmt.Sprintf(msgs.HeaderFrontSent, req.OddCount, req.Printer)
