@@ -153,10 +153,10 @@ flipside preview-dialog --lang=ko --even-order=reverse --binding=short --rotate=
 
 Paper feed paths differ between printer designs, so choose a starting preset based on how your printer outputs pages:
 
-| Printer Type | Output Tray Orientation | Recommended Starting Preset |
+| Printer Type | Paper Path & Output Orientation | Recommended Starting Preset |
 |---|---|---|
-| **Inkjet** (e.g., Canon PIXMA/G-series, Epson EcoTank, HP DeskJet) | **Face-up** (last printed sheet lands on top) | `--even-order=reverse --long-rotate=0 --short-rotate=180` |
-| **Laser / LED** (e.g., Brother HL, HP LaserJet, Samsung) | **Face-down** (sheets exit collated in order) | `--even-order=normal --long-rotate=0 --short-rotate=180` |
+| **Rear-tray Inkjet** (e.g., Canon PIXMA/G-series, Epson EcoTank) | **Face-up** output; flipping stack over puts Page 1 facing the front pickup roller | `--even-order=normal --long-rotate=0 --short-rotate=180` |
+| **Front-cassette Laser / Inkjet** (e.g., Brother HL, HP LaserJet) | **Face-down** output; reloading without reversing feeds last sheet first (or toggle if flipped) | `--even-order=reverse --long-rotate=0 --short-rotate=180` |
 
 > **Tip:** Some rear-tray inkjets and front-cassette lasers flip the sheet 180° inside the feed path. If your back pages come out upside down, swap `0` and `180` for that binding mode.
 
