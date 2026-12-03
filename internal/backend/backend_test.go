@@ -113,12 +113,13 @@ func setupTestBackendEnv(t *testing.T, mime string) (store *config.Store, backen
 		t.Fatal(err)
 	}
 
-	// Create executable fake original backend script ("usb") that records env & args
-	// and emits a realistic CUPS marker-levels stderr line.
+	// Create executable fake original backend script ("usb") that records env, args,
+	// and stdin payload, and emits a realistic CUPS marker-levels stderr line.
 	usbBackend := filepath.Join(backendDir, "usb")
 	usbScript := fmt.Sprintf(`#!/bin/sh
-printf 'CALL|URI=%%s|PPD=%%s|CT=%%s|FCT=%%s|ARGS=%%s|%%s|%%s|%%s|%%s\n' \
-  "$DEVICE_URI" "$PPD" "$CONTENT_TYPE" "$FINAL_CONTENT_TYPE" "$1" "$2" "$3" "$4" "$5" >> %q
+payload=$(cat)
+printf 'CALL|ARGC=%%s|URI=%%s|PPD=%%s|CT=%%s|FCT=%%s|ARGS=%%s|%%s|%%s|%%s|%%s|STDIN=%%s\n' \
+  "$#" "$DEVICE_URI" "$PPD" "$CONTENT_TYPE" "$FINAL_CONTENT_TYPE" "$1" "$2" "$3" "$4" "$5" "$payload" >> %q
 echo "ATTR: marker-levels=85,70,60,90" >&2
 exit 0
 `, logFile)
@@ -264,6 +265,14 @@ func TestBackendDuplexContinueAndCancel(t *testing.T) {
 			lines := strings.Split(strings.TrimSpace(string(logBytes)), "\n")
 			if len(lines) != tc.wantBackendCnt {
 				t.Fatalf("backend calls = %d, want %d\n%s", len(lines), tc.wantBackendCnt, string(logBytes))
+			}
+			for _, line := range lines {
+				if !strings.Contains(line, "ARGC=5|") {
+					t.Fatalf("expected 6-arg CUPS backend ABI (ARGC=5 after argv[0]), got: %s", line)
+				}
+				if !strings.Contains(line, "STDIN=FILTERED:") {
+					t.Fatalf("expected filtered payload piped to backend stdin, got: %s", line)
+				}
 			}
 		})
 	}

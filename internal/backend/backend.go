@@ -310,12 +310,22 @@ func (r *Runner) forwardPDF(
 		payloadPath = filteredPath
 	}
 
-	// Execute original CUPS backend directly (no shell), passing stderr straight through
-	// so marker-levels (ink/toner status) and printer warnings are preserved.
-	cmd := exec.Command(backendPath, job.JobID, job.User, job.Title, copies, cleanedOptions, payloadPath)
+	// Execute original CUPS backend directly (no shell) using the standard
+	// 6-argument CUPS filter-to-backend ABI (payload on stdin) so all backends—
+	// including vendor backends like Canon's cnijbe2 that expect stdin—work reliably.
+	// Stderr is passed straight through to preserve marker-levels and warnings.
+	payloadFile, err := os.Open(payloadPath)
+	if err != nil {
+		r.logf("ERROR: flipside: open payload %s: %v", payloadPath, err)
+		return ExitFailed
+	}
+	defer func() { _ = payloadFile.Close() }()
+
+	cmd := exec.Command(backendPath, job.JobID, job.User, job.Title, copies, cleanedOptions)
 	// Per CUPS backend ABI, argv[0] is the Device URI.
 	cmd.Args[0] = cfg.OriginalURI
 	cmd.Env = buildBackendEnv(os.Environ(), cfg)
+	cmd.Stdin = payloadFile
 	if r.Stderr != nil {
 		cmd.Stderr = r.Stderr
 	} else {
