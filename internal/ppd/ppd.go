@@ -15,6 +15,7 @@ const (
 	PatchedFilterLine = `*cupsFilter2: "application/vnd.cups-pdf application/vnd.cups-pdf 0 -"`
 	ManualCopiesLine  = `*cupsManualCopies: true`
 	BackSideLine      = `*cupsBackSide: Normal`
+	OutputOrderLine   = `*DefaultOutputOrder: Normal`
 )
 
 var duplexBlockLines = []string{
@@ -281,6 +282,19 @@ func Patch(content []byte) ([]byte, error) {
 				insertedBackSide = true
 			}
 			continue
+		}
+
+		// Force normal page order before flipside receives the PDF so pdftopdf
+		// does not pre-reverse pages (which breaks odd-page blank padding and even_order).
+		if strings.HasPrefix(trimmed, "*DefaultOutputOrder:") {
+			out = append(out, OutputOrderLine)
+			continue
+		}
+		if strings.HasPrefix(trimmed, "*PageStackOrder ") {
+			if colon := strings.IndexByte(trimmed, ':'); colon > 0 {
+				out = append(out, trimmed[:colon+1]+" Normal")
+				continue
+			}
 		}
 
 		out = append(out, raw)

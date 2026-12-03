@@ -223,6 +223,38 @@ func TestPatchReplacesExistingIncompleteDuplexWithoutDuplicates(t *testing.T) {
 	}
 }
 
+func TestPatchNormalizesReverseOutputOrder(t *testing.T) {
+	input := `*PPD-Adobe: "4.3"
+*NickName: "Face-Up Inkjet"
+*cupsFilter2: "image/pwg-raster image/pwg-raster 100 -"
+*OpenUI *OutputBin: PickOne
+*DefaultOutputBin: FaceUp
+*DefaultOutputOrder: Reverse
+*OutputBin FaceUp: ""
+*PageStackOrder FaceUp: Reverse
+*CloseUI: *OutputBin
+`
+	patched, err := Patch([]byte(input))
+	if err != nil {
+		t.Fatalf("Patch failed: %v", err)
+	}
+	s := string(patched)
+	if strings.Contains(s, "Reverse") {
+		t.Fatalf("expected all Reverse output-order directives normalized to Normal:\n%s", s)
+	}
+	if !strings.Contains(s, "*DefaultOutputOrder: Normal") || !strings.Contains(s, "*PageStackOrder FaceUp: Normal") {
+		t.Fatalf("missing normalized Normal output-order directives:\n%s", s)
+	}
+	// Verify idempotency.
+	patched2, err := Patch(patched)
+	if err != nil {
+		t.Fatalf("second Patch failed: %v", err)
+	}
+	if !bytes.Equal(patched, patched2) {
+		t.Fatalf("Patch not idempotent with output-order normalization")
+	}
+}
+
 func TestPatchPassesCupstestppd(t *testing.T) {
 	if _, err := exec.LookPath("cupstestppd"); err != nil {
 		t.Skip("cupstestppd not installed; skipping")
