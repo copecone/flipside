@@ -1,6 +1,10 @@
 package i18n
 
-import "testing"
+import (
+	"fmt"
+	"strings"
+	"testing"
+)
 
 func TestDetectLang(t *testing.T) {
 	tests := []struct {
@@ -33,6 +37,14 @@ func TestLookupCatalogsComplete(t *testing.T) {
 		if m.WindowTitle == "" || m.YesButton == "" || m.NoButton == "" ||
 			m.Step1Reverse == "" || m.Step1Normal == "" || m.Step2Flip == "" || m.Step3Continue == "" {
 			t.Errorf("incomplete catalog for %q: %+v", lang, m)
+		}
+		header := fmt.Sprintf(m.HeaderFrontSent, 3, "Example_Printer")
+		if strings.Contains(header, "%!") || !strings.Contains(header, "Example_Printer") || !strings.Contains(header, "3") {
+			t.Errorf("broken HeaderFrontSent format for %q: %q", lang, header)
+		}
+		title := fmt.Sprintf(m.WindowTitle, "Example_Printer")
+		if strings.Contains(title, "%!") || !strings.Contains(title, "Example_Printer") {
+			t.Errorf("broken WindowTitle format for %q: %q", lang, title)
 		}
 	}
 }
