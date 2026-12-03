@@ -413,17 +413,25 @@ func BuildCupsFilterArgs(cfg config.PrinterConfig, cleanedOptions, inputPDF stri
 	}
 	if strings.TrimSpace(cleanedOptions) != "" {
 		args = append(args, "-o", cleanedOptions)
+	} else if cfg.UsePPDFilters {
+		// Ensure argv[5] is non-empty for vendor PPD filters (e.g. Canon rastertocanonij)
+		// that fail when cupsParseOptions returns NULL on an empty options string.
+		args = append(args, "-o", "sides=one-sided")
 	}
 	args = append(args, "-d", cfg.Printer, inputPDF)
 	return args
 }
 
 func buildBackendEnv(baseEnv []string, cfg config.PrinterConfig) []string {
+	contentType := cfg.FinalMIME
+	if cfg.UsePPDFilters {
+		contentType = "application/octet-stream"
+	}
 	overrides := map[string]string{
 		"DEVICE_URI":         cfg.OriginalURI,
 		"PPD":                cfg.OriginalPPD,
-		"CONTENT_TYPE":       cfg.FinalMIME,
-		"FINAL_CONTENT_TYPE": cfg.FinalMIME,
+		"CONTENT_TYPE":       contentType,
+		"FINAL_CONTENT_TYPE": contentType,
 	}
 
 	result := make([]string, 0, len(baseEnv)+len(overrides))

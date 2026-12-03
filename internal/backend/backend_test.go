@@ -277,3 +277,41 @@ func TestBackendDuplexContinueAndCancel(t *testing.T) {
 		})
 	}
 }
+
+func TestUsePPDFiltersDefaultsAndOctetStreamEnv(t *testing.T) {
+	cfg := config.PrinterConfig{
+		Printer:       "Test_Canon",
+		OriginalURI:   "cnijbe2://Canon/?port=net&serial=00-11-22-33-44-55",
+		OriginalPPD:   "/etc/flipside/Test_Canon/original.ppd",
+		FinalMIME:     "application/vnd.cups-raster",
+		FilterMIME:    "application/vnd.cups-raster",
+		UsePPDFilters: true,
+	}
+
+	// Empty cleanedOptions must fall back to -o sides=one-sided so vendor filters
+	// like rastertocanonij never receive a NULL cups_option_t list.
+	args := BuildCupsFilterArgs(cfg, "", "/tmp/in.pdf")
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "-e -p /etc/flipside/Test_Canon/original.ppd -i application/vnd.cups-pdf -m printer/Test_Canon -o sides=one-sided -d Test_Canon /tmp/in.pdf") {
+		t.Fatalf("unexpected BuildCupsFilterArgs output: %q", joined)
+	}
+
+	// Non-empty cleanedOptions should be passed through without adding a duplicate -o.
+	argsWithOpts := BuildCupsFilterArgs(cfg, "MediaType=highres", "/tmp/in.pdf")
+	joinedWithOpts := strings.Join(argsWithOpts, " ")
+	if !strings.Contains(joinedWithOpts, "-o MediaType=highres") || strings.Contains(joinedWithOpts, "sides=one-sided") {
+		t.Fatalf("unexpected BuildCupsFilterArgs with options: %q", joinedWithOpts)
+	}
+
+	// Backend env must report application/octet-stream once PPD vendor filters ran.
+	env := buildBackendEnv(nil, cfg)
+	envMap := make(map[string]string, len(env))
+	for _, kv := range env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	if envMap["CONTENT_TYPE"] != "application/octet-stream" || envMap["FINAL_CONTENT_TYPE"] != "application/octet-stream" {
+		t.Fatalf("unexpected content types for UsePPDFilters=true: CT=%q FCT=%q", envMap["CONTENT_TYPE"], envMap["FINAL_CONTENT_TYPE"])
+	}
+}
